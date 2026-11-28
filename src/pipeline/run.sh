@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
+
+export PYTHONPATH="$PWD/src"
 
 mkdir -p runs
 
@@ -49,14 +51,14 @@ case "${1:-status}" in
             )
 
         elif [ "${3:-}" = "private" ]; then
-            python -m l2bt_ad2.predict --backbone "$b" --category "$c" --splits private
+            python -m pipeline.predict --backbone "$b" --category "$c" --splits private
 
         else
             echo "=== $(date '+%F %T') $b / $c"
 
-            python -m l2bt_ad2.train --backbone "$b" --category "$c"
-            python -m l2bt_ad2.predict --backbone "$b" --category "$c"
-            python -m l2bt_ad2.evaluate | tail -n +4
+            python -m pipeline.train --backbone "$b" --category "$c"
+            python -m pipeline.predict --backbone "$b" --category "$c"
+            python -m pipeline.evaluate | tail -n +4
         fi
         ;;
 
