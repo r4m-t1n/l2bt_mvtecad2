@@ -11,12 +11,11 @@ L2BT, trained on MVTec AD 2 with two backbones (DINOv2 ViT-B/14 and DINOv3 ViT-B
 ## How to run
 
 ```bash
-
 bash src/pipeline/run.sh status
 
 nohup bash src/pipeline/run.sh dinov2 can > runs/dinov2_can.log 2>&1 &
 
-python -m pipeline.evaluate
+PYTHONPATH=src python -m pipeline.evaluate
 
 bash src/pipeline/run.sh dinov2 can private
 

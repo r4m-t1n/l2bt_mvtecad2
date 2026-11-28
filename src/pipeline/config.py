@@ -1,8 +1,8 @@
 import os
 from pathlib import Path
 
-folder = Path(__file__).resolve().parents[1]
-data_path = Path(os.environ.get("MVTEC_AD2_ROOT", folder.parent / "src" / "data" / "mvtec_ad_2"))
+folder = Path(__file__).resolve().parents[2]
+data_path = Path(os.environ.get("MVTEC_AD2_ROOT", folder / "data" / "mvtec_ad_2"))
 runs_path = Path(os.environ.get("L2BT_RUNS", folder / "runs"))
 
 classes = ["can", "fabric", "fruit_jelly", "rice", "sheet_metal", "vial", "wallplugs", "walnuts"]

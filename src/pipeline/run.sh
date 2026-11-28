@@ -43,7 +43,7 @@ case "${1:-status}" in
             (
                 cd "runs/$b"
 
-                python ../../../src/MVTecAD2_public_code_utils/check_and_prepare_data_for_upload.py "$PWD/submission"
+                python ../../src/MVTecAD2_public_code_utils/check_and_prepare_data_for_upload.py "$PWD/submission"
 
                 mv submission.tar.gz "l2bt_$b.tar.gz"
 
