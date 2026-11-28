@@ -1,188 +1,102 @@
+from types import SimpleNamespace
+
+import cv2
 import numpy as np
-from scipy.ndimage import label
-from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score
+import torch
 
-MAX_FPR = 0.05
+bins = 65536
 
-def image_metrics(scores, labels):
-    if len(np.unique(labels)) < 2:
-        return {"image_auroc": float("nan"), "image_ap": float("nan"), "image_f1max": float("nan")}
-    precision, recall, _ = precision_recall_curve(labels, scores)
-    f1 = np.divide(2 * precision * recall, precision + recall,
-                   out=np.zeros_like(precision), where=(precision + recall) > 0)
-    return {
-        "image_auroc": float(roc_auc_score(labels, scores)),
-        "image_ap": float(average_precision_score(labels, scores)),
-        "image_f1max": float(f1.max()),
-    }
 
-def pixel_metrics(maps, masks):
-    truth = (masks.reshape(-1) > 0).astype(np.uint8)
-    if truth.max() == 0:
-        return {"pixel_auroc": float("nan"), "pixel_ap": float("nan")}
-    scores = maps.reshape(-1)
-    return {"pixel_auroc": float(roc_auc_score(truth, scores)), "pixel_ap": float(average_precision_score(truth, scores))}
+def to_bits(amap):
+    bits = amap.to(torch.float16).numpy().view(np.uint16).copy()
+    bits[bits == 0x8000] = 0
+    return bits
 
-def get_regions(masks):
-    binary = masks > 0
-    h, w = binary.shape[1:]
-    regions = []
-    for i in range(len(binary)):
-        if not binary[i].any():
-            continue
-        labelled, count = label(binary[i])
-        flat = labelled.reshape(-1)
-        for region in range(1, count + 1):
-            regions.append((np.flatnonzero(flat == region) + i * h * w).astype(np.int64))
-    return {"regions": regions, "negatives": ~binary.reshape(-1), "shape": binary.shape}
 
-def frac_above(sorted_scores, thresholds):
-    return (len(sorted_scores) - np.searchsorted(sorted_scores, thresholds, side="left")) / len(sorted_scores)
+class PixelHist:
+    def __init__(self, d=None):
+        d = d or {}
+        self.neg = np.asarray(d.get("neg", np.zeros(bins, np.int64)), np.int64)
+        self.pos = np.asarray(d.get("pos", np.zeros(bins, np.int64)), np.int64)
+        self.pro = np.asarray(d.get("pro", np.zeros(bins)), np.float64)
+        self.n_regions = int(d.get("n_regions", 0))
 
-def calc_aupro(maps, regions, max_fpr=MAX_FPR, n_thresholds=64):
-    if maps.shape != regions["shape"]:
-        raise ValueError(f"map shape {maps.shape} does not match ground truth {regions['shape']}")
-    if not regions["regions"]:
-        return float("nan")
+    def add(self, bits, mask):
+        self.neg += np.bincount(bits[~mask], minlength=bins)
+        if mask.any():
+            self.pos += np.bincount(bits[mask], minlength=bins)
+            n, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+            sizes = np.bincount(labels.ravel(), minlength=n).astype(np.float64)
+            self.pro += np.bincount(bits[mask], weights=1.0 / sizes[labels[mask]], minlength=bins)
+            self.n_regions += n - 1
 
-    flat = maps.reshape(-1)
-    negatives = np.sort(flat[regions["negatives"]])
-    region_scores = [np.sort(flat[idx]) for idx in regions["regions"]]
+    def save_dict(self):
+        return {"neg": self.neg, "pos": self.pos, "pro": self.pro, "n_regions": self.n_regions}
 
-    lo = 1.0 - min(1.0, max_fpr * 2)
-    thresholds = np.unique(np.quantile(negatives, np.linspace(lo, 1.0, n_thresholds)))
 
-    fprs = frac_above(negatives, thresholds)
-    pros = np.stack([frac_above(r, thresholds) for r in region_scores], axis=1).mean(axis=1)
+def trapz(y, x):
+    return float(np.sum((x[1:] - x[:-1]) * (y[1:] + y[:-1]) / 2))
 
-    order = np.argsort(fprs)
-    fprs = np.concatenate([[0.0], fprs[order]])
-    pros = np.concatenate([[0.0], pros[order]])
 
-    keep = fprs <= max_fpr
-    x, y = fprs[keep], pros[keep]
-    if x[-1] < max_fpr:
-        rest = np.flatnonzero(~keep)
-        end = y[-1]
-        if len(rest):
-            nxt = rest[0]
-            span = fprs[nxt] - x[-1]
-            frac = (max_fpr - x[-1]) / span if span > 0 else 0.0
-            end = y[-1] + frac * (pros[nxt] - y[-1])
-        x, y = np.append(x, max_fpr), np.append(y, end)
-    return float(np.trapezoid(y, x) / max_fpr)
+def get_pixel_scores(hist, limits):
+    idx = np.nonzero(hist.neg + hist.pos)[0][::-1]
+    fp = np.cumsum(hist.neg[idx]).astype(np.float64)
+    tp = np.cumsum(hist.pos[idx]).astype(np.float64)
+    res = {}
 
-def aupro(maps, masks, max_fpr=MAX_FPR, n_thresholds=64):
-    return calc_aupro(maps, get_regions(masks), max_fpr, n_thresholds)
+    fpr_all = np.r_[0.0, np.minimum(fp / fp[-1], 1.0)]
+    pro_all = np.r_[0.0, np.minimum(np.cumsum(hist.pro[idx]) / hist.n_regions, 1.0)]
+    for lim in limits:
+        f_lim = float(np.float32(lim))
+        i = int(np.nonzero(fpr_all <= f_lim)[0][-1])
+        fpr = fpr_all[:i + 1]
+        pro = pro_all[:i + 1]
+        if fpr_all[i] < f_lim and i + 1 < fpr_all.size:
+            f1, f2 = fpr_all[i], fpr_all[i + 1]
+            p1, p2 = pro_all[i], pro_all[i + 1]
+            fpr = np.r_[fpr, f_lim]
+            pro = np.r_[pro, p1 + (p2 - p1) * (f_lim - f1) / (f2 - f1)]
+        res["AUPRO@" + str(round(lim * 100)) + "%"] = trapz(pro, fpr) / fpr[-1]
 
-def seg_f1(maps, masks, thr):
-    return {"threshold": float(thr), **mask_f1(maps >= thr, masks)}
+    res["P-AUROC"] = trapz(np.r_[0.0, tp] / tp[-1], np.r_[0.0, fp] / fp[-1])
+    prec = np.r_[(tp / (tp + fp))[::-1], 1.0]
+    rec = np.r_[(tp / tp[-1])[::-1], 0.0]
+    order = np.argsort(rec, kind="stable")
+    res["P-AUPR"] = trapz(prec[order], rec[order])
+    res["P-F1max"] = float(np.max(2 * prec * rec / (prec + rec + 1e-10)))
+    return res
 
-def seg_f1_curve(maps, masks, n_thresholds=256):
-    truth = masks > 0
-    pos = np.sort(maps[truth].reshape(-1))
-    neg = np.sort(maps[~truth].reshape(-1))
-    thresholds = np.unique(np.quantile(pos, np.linspace(0.0, 1.0, n_thresholds)))
-    tp = len(pos) - np.searchsorted(pos, thresholds, side="left")
-    fp = len(neg) - np.searchsorted(neg, thresholds, side="left")
-    fn = len(pos) - tp
-    return thresholds, 2 * tp / np.maximum(1e-12, 2 * tp + fp + fn)
 
-def best_seg_f1(maps, masks, n_thresholds=256):
-    if not (masks > 0).any():
-        return {"best_seg_f1": float("nan"), "best_threshold": float("nan")}
-    thresholds, f1 = seg_f1_curve(maps, masks, n_thresholds)
-    best = seg_f1(maps, masks, float(thresholds[int(np.argmax(f1))]))
-    return {f"best_{k}": best[k] for k in ("seg_f1", "threshold", "predicted_fraction", "seg_precision", "seg_recall")}
+def calc_f1(tp, fp, fn):
+    return float(2 * tp / max(2 * tp + fp + fn, 1))
 
-def confusion(scores, labels, thr):
-    pred = scores >= thr
-    truth = labels > 0
-    tp = int((pred & truth).sum())
-    fp = int((pred & ~truth).sum())
-    fn = int((~pred & truth).sum())
-    tn = int((~pred & ~truth).sum())
-    return {
-        "threshold": float(thr),
-        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
-        "recall": tp / max(1, tp + fn),
-        "precision": tp / max(1, tp + fp),
-        "fpr": fp / max(1, fp + tn),
-        "f1": 2 * tp / max(1, 2 * tp + fp + fn),
-    }
 
-def best_class_f1(scores, labels, allow_degenerate=False):
-    if len(np.unique(labels)) < 2:
-        return {"best_class_f1": float("nan"), "best_image_threshold": float("nan")}
-    unique = np.unique(scores)
-    candidates = np.concatenate([[unique[0]], (unique[:-1] + unique[1:]) / 2, [unique[-1]]])
-    points = [confusion(scores, labels, t) for t in candidates]
+def get_seg_f1(hist, thr):
+    on = np.arange(bins, dtype=np.uint16).view(np.float16).astype(np.float64) > thr
+    on[0x7C00:] = False
+    tp = hist.pos[on].sum()
+    fp = hist.neg[on].sum()
+    fn = hist.pos.sum() - tp
+    return calc_f1(tp, fp, fn)
 
-    total = len(labels)
 
-    def all_or_none(p):
-        return (p["tp"] + p["fp"]) in (0, total)
+def get_class_f1(maxes, labels, thr):
+    pred = np.asarray(maxes) > thr
+    y = np.asarray(labels).astype(bool)
+    tp = (pred & y).sum()
+    fp = (pred & ~y).sum()
+    fn = (~pred & y).sum()
+    return calc_f1(tp, fp, fn)
 
-    usable = [p for p in points if allow_degenerate or not all_or_none(p)] or points
-    best = max(usable, key=lambda p: p["f1"])
-    floor = max((p["f1"] for p in points if all_or_none(p)), default=float("nan"))
-    return {"best_class_f1": best["f1"], "best_image_threshold": best["threshold"],
-            "best_class_recall": best["recall"], "best_class_precision": best["precision"],
-            "best_class_fpr": best["fpr"],
-            "all_positive_f1": floor, "is_degenerate": all_or_none(best)}
 
-def make_masks(maps, thr, gate=None, min_px=1):
-    binary = maps >= thr
-    if gate is None:
-        return binary
-    keep = np.asarray(gate, dtype=bool)
-    binary[~keep] = False
-    for i in np.flatnonzero(keep):
-        row = binary[i]
-        if row.any():
-            continue
-        flat = maps[i].reshape(-1)
-        top = np.argpartition(flat, -min_px)[-min_px:]
-        row.reshape(-1)[top] = True
-    return binary
+def get_image_scores(scores, labels):
+    from anomalib.metrics import AUPR, AUROC, F1Max
 
-def mask_f1(binary, masks):
-    truth = masks > 0
-    tp = int((binary & truth).sum())
-    fp = int((binary & ~truth).sum())
-    fn = int((~binary & truth).sum())
-    return {
-        "seg_f1": 2 * tp / max(1, 2 * tp + fp + fn),
-        "seg_precision": tp / max(1, tp + fp),
-        "seg_recall": tp / max(1, tp + fn),
-        "predicted_fraction": float(binary.mean()),
-    }
-
-def score_submission(maps, masks, labels, thr, gate=None, min_px=1):
-    binary = make_masks(maps, thr, gate, min_px)
-    result = mask_f1(binary, masks)
-    flagged = binary.reshape(len(binary), -1).any(1)
-    point = confusion(flagged.astype(np.float64), labels, 0.5)
-    result.update({
-        "threshold": float(thr),
-        "class_f1": point["f1"], "class_recall": point["recall"],
-        "class_precision": point["precision"], "class_fpr": point["fpr"],
-        "flagged_fraction": float(flagged.mean()),
-        "joint": 0.5 * (result["seg_f1"] + point["f1"]),
-    })
-    return result
-
-def get_thresholds(maps, masks, n):
-    truth = masks > 0
-    parts = [maps.reshape(len(maps), -1).max(1)]
-    if truth.any():
-        parts.append(np.quantile(maps[truth].reshape(-1), np.linspace(0.0, 1.0, n)))
-    grid = np.unique(np.concatenate([np.asarray(p, dtype=np.float64).reshape(-1) for p in parts]))
-    if len(grid) > 2 * n:
-        grid = grid[np.unique(np.linspace(0, len(grid) - 1, 2 * n).astype(int))]
-    return grid
-
-def best_joint(maps, masks, labels, gate=None, min_px=1, n_thresholds=96):
-    best = max((score_submission(maps, masks, labels, t, gate, min_px) for t in get_thresholds(maps, masks, n_thresholds)),
-               key=lambda r: r["joint"])
-    return {"best_threshold": best["threshold"], **best}
+    batch = SimpleNamespace(pred_score=torch.as_tensor(np.asarray(scores, np.float32)),
+                            gt_label=torch.as_tensor(np.asarray(labels, np.int64)))
+    res = {}
+    for name, metric_class in [("I-AUROC", AUROC), ("I-AUPR", AUPR), ("I-F1max", F1Max)]:
+        m = metric_class(fields=["pred_score", "gt_label"])
+        m.update(batch)
+        res[name] = float(m.compute())
+    return res
